@@ -2,15 +2,20 @@ import Foundation
 import os
 
 /// [custom] Falls back from a cloud transcription provider (e.g. Soniox) to a downloaded
-/// local Whisper model when the cloud request fails, and supports a "local only" mode.
+/// local model when the cloud request fails, and supports a "local only" mode.
+/// The local model is Apple Speech; Whisper takes over when Apple Speech fails or returns nothing.
 @MainActor
 final class CloudFallbackPolicy {
     static let shared = CloudFallbackPolicy()
 
+    struct EmptyAppleSpeechResult: Error, LocalizedError {
+        var errorDescription: String? { "Apple Speech returned no text." }
+    }
+
     nonisolated static let localOnlyKey = "CustomLocalOnlyMode"
     nonisolated static let fallbackEnabledKey = "CustomCloudFallbackEnabled"
     nonisolated static let preferredLocalModelKey = "CustomFallbackLocalModelName"
-    nonisolated static let defaultPreferredLocalModel = "ggml-large-v3-turbo"
+    nonisolated static let defaultPreferredLocalModel = "apple-speech"
 
     private var core = CloudFallbackCore()
     private let defaults: UserDefaults
@@ -37,8 +42,12 @@ final class CloudFallbackPolicy {
         }
     }
 
-    func localModel(in usableModels: [any TranscriptionModel]) -> (any TranscriptionModel)? {
-        let localModels = usableModels.filter { $0.provider == .whisper }
+    func localModel(
+        in usableModels: [any TranscriptionModel], excludingAppleSpeech: Bool = false
+    ) -> (any TranscriptionModel)? {
+        let localModels = usableModels.filter {
+            $0.provider == .whisper || ($0.provider == .nativeApple && !excludingAppleSpeech)
+        }
         let preferred = defaults.string(forKey: Self.preferredLocalModelKey) ?? Self.defaultPreferredLocalModel
         guard
             let name = CloudFallbackCore.pickLocalModelName(
@@ -76,14 +85,16 @@ final class CloudFallbackPolicy {
         usableModels: [any TranscriptionModel]
     ) -> TranscriptionRuntimeConfiguration? {
         let isCloud = Self.isCloud(configuration.model.provider)
+        let isAppleSpeech = configuration.model.provider == .nativeApple
         let isCancellation = error is CancellationError
         if isCloud, !isCancellation {
             core.recordCloudFailure(now: Date())
         }
-        let local = localModel(in: usableModels)
+        let local = localModel(in: usableModels, excludingAppleSpeech: isAppleSpeech)
         guard
             core.shouldFallback(
                 isCloud: isCloud,
+                isAppleSpeech: isAppleSpeech,
                 fallbackEnabled: isFallbackEnabled,
                 hasLocalModel: local != nil,
                 isCancellation: isCancellation
@@ -93,7 +104,7 @@ final class CloudFallbackPolicy {
             return nil
         }
         logger.error(
-            "Cloud transcription failed (\(error.localizedDescription, privacy: .public)); falling back to \(local.displayName, privacy: .public)"
+            "\(configuration.model.displayName, privacy: .public) transcription failed (\(error.localizedDescription, privacy: .public)); falling back to \(local.displayName, privacy: .public)"
         )
         return localConfiguration(from: configuration, model: local)
     }
@@ -107,11 +118,14 @@ final class CloudFallbackPolicy {
         from configuration: TranscriptionRuntimeConfiguration,
         model: any TranscriptionModel
     ) -> TranscriptionRuntimeConfiguration {
-        TranscriptionRuntimeConfiguration(
+        let language =
+            model.provider == .nativeApple
+            ? CloudFallbackCore.appleSpeechLanguage(for: configuration.language) : configuration.language
+        return TranscriptionRuntimeConfiguration(
             mode: configuration.mode,
             model: model,
             language: TranscriptionLanguageSupport.validLanguageOrFallback(
-                configuration.language, for: model, realtimeEnabled: false),
+                language, for: model, realtimeEnabled: false),
             isRealtimeEnabled: false
         )
     }

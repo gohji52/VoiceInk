@@ -105,41 +105,56 @@ class TranscriptionPipeline {
             let transcriptionStart = Date()
             var text: String
             var fallbackModelName: String?
-            do {
-                if let session {
-                    text = try await session.transcribe(audioURL: audioURL)
-                } else {
-                    text = try await serviceRegistry.transcribe(
-                        audioURL: audioURL,
-                        model: model,
-                        context: transcriptionConfiguration.requestContext
-                    )
+            // [custom] Cloud → Apple Speech → Whisper. Each failure moves on to the next local model.
+            var attempt = transcriptionConfiguration
+            var attemptSession = session
+            while true {
+                do {
+                    if let attemptSession {
+                        text = try await attemptSession.transcribe(audioURL: audioURL)
+                    } else {
+                        text = try await serviceRegistry.transcribe(
+                            audioURL: audioURL,
+                            model: attempt.model,
+                            context: attempt.requestContext
+                        )
+                    }
+                    if CloudFallbackCore.shouldRetryEmptyResult(
+                        text, isAppleSpeech: attempt.model.provider == .nativeApple)
+                    {
+                        throw CloudFallbackPolicy.EmptyAppleSpeechResult()
+                    }
+                    CloudFallbackPolicy.shared.recordSuccess(for: attempt.model.provider)
+                    break
+                } catch {
+                    let isEmptyResult = error is CloudFallbackPolicy.EmptyAppleSpeechResult
+                    guard !shouldCancel(),
+                        let fallback = CloudFallbackPolicy.shared.fallbackConfiguration(
+                            for: attempt,
+                            error: error,
+                            usableModels: usableModelsProvider()
+                        )
+                    else {
+                        if isEmptyResult {
+                            text = ""
+                            break
+                        }
+                        throw error
+                    }
+                    // Silence also yields an empty result, so do not warn about it.
+                    if !isEmptyResult {
+                        NotificationManager.shared.showNotification(
+                            title: String(
+                                format: String(localized: "%@ failed. Using %@ instead."),
+                                attempt.model.displayName, fallback.model.displayName),
+                            type: .warning,
+                            duration: 4.0
+                        )
+                    }
+                    attempt = fallback
+                    attemptSession = nil
+                    fallbackModelName = "\(fallback.model.displayName) (fallback)"
                 }
-                CloudFallbackPolicy.shared.recordSuccess(for: model.provider)
-            } catch {
-                // [custom] Cloud failure → retry with the local Whisper model.
-                guard !shouldCancel(),
-                    let fallback = CloudFallbackPolicy.shared.fallbackConfiguration(
-                        for: transcriptionConfiguration,
-                        error: error,
-                        usableModels: usableModelsProvider()
-                    )
-                else {
-                    throw error
-                }
-                NotificationManager.shared.showNotification(
-                    title: String(
-                        format: String(localized: "%@ failed. Using %@ instead."),
-                        model.displayName, fallback.model.displayName),
-                    type: .warning,
-                    duration: 4.0
-                )
-                text = try await serviceRegistry.transcribe(
-                    audioURL: audioURL,
-                    model: fallback.model,
-                    context: fallback.requestContext
-                )
-                fallbackModelName = "\(fallback.model.displayName) (fallback)"
             }
             text = TranscriptionOutputFilter.filter(text)
             let transcriptionDuration = Date().timeIntervalSince(transcriptionStart)

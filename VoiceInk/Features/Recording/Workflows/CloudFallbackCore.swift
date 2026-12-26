@@ -1,8 +1,8 @@
 import Foundation
 
-/// [custom] Pure decision logic for cloud → local transcription fallback.
+/// [custom] Pure decision logic for cloud → Apple Speech → Whisper transcription fallback.
 /// Has no app dependencies so it can be unit-tested with plain `swiftc`
-/// (see `bench/tests/` in the parent repository).
+/// (see `tests/swift/` in the parent repository).
 struct CloudFallbackCore {
     enum Route: Equatable {
         case asConfigured
@@ -22,9 +22,10 @@ struct CloudFallbackCore {
         return .asConfigured
     }
 
-    /// Decides after a transcription error whether to retry with the local model.
-    func shouldFallback(isCloud: Bool, fallbackEnabled: Bool, hasLocalModel: Bool, isCancellation: Bool) -> Bool {
-        isCloud && fallbackEnabled && hasLocalModel && !isCancellation
+    /// Decides after a transcription error whether to retry with another local model.
+    /// Cloud providers and Apple Speech may fall back; Whisper is the last resort.
+    func shouldFallback(isCloud: Bool, isAppleSpeech: Bool = false, fallbackEnabled: Bool, hasLocalModel: Bool, isCancellation: Bool) -> Bool {
+        (isCloud || isAppleSpeech) && fallbackEnabled && hasLocalModel && !isCancellation
     }
 
     mutating func recordCloudFailure(now: Date) {
@@ -41,5 +42,19 @@ struct CloudFallbackCore {
         return available.first { $0.contains("large-v3-turbo") }
             ?? available.first { $0.contains("large") }
             ?? available.first
+    }
+
+    /// Apple Speech has no automatic language detection, and the app would otherwise turn
+    /// "auto" into en-US. Unspecified and Japanese selections are pinned to ja-JP.
+    static func appleSpeechLanguage(for language: String?) -> String {
+        switch language {
+        case nil, "", "auto", "ja": return "ja-JP"
+        case let language?: return language
+        }
+    }
+
+    /// Apple Speech returning nothing is retried with Whisper instead of being accepted.
+    static func shouldRetryEmptyResult(_ text: String, isAppleSpeech: Bool) -> Bool {
+        isAppleSpeech && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
