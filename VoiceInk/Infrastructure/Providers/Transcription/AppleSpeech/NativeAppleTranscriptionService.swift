@@ -148,7 +148,8 @@ class NativeAppleTranscriptionService: TranscriptionService {
                 throw error
             }
 
-            return finalTranscription
+            // [custom] Remove the space before "？" and "！".
+            return AppleSpeechTextCleaner.clean(finalTranscription)
         #else
             throw ServiceError.unsupportedOS
         #endif
